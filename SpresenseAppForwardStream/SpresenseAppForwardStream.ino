@@ -1,7 +1,8 @@
-// SpresenseApp.ino
+// SpresenseAppForwardStream.ino
 // Sends framed data chunks over UART to the nRF52840.
 
 #include <Arduino.h>
+#include "signal_proc.h"
 
 // ====== Constants copied from main.c ======
 #define NOTIFY_INTERVAL_NORMAL       150
@@ -56,7 +57,8 @@ bool readFrameUSB(uint8_t& type, uint8_t* buf, uint16_t& len) {
   uint8_t l1 = (uint8_t)USB_UART.read();
   uint16_t need = (uint16_t)l0 | ((uint16_t)l1 << 8);
 
-  if (need > (FLOATS_PER_NOTIFICATION * sizeof(float))) return false;
+  uint16_t base = (FLOATS_PER_NOTIFICATION * sizeof(float));
+  if (!(need == base || need == (uint16_t)(base + 4))) return false;
 
   // 3) read payload
   uint16_t have = 0;
@@ -83,22 +85,39 @@ void setup() {
     delay(10); 
   } 
   NRF_UART.begin(115200);       // UART on D0/D1 to nRF
+  randomSeed((uint32_t)micros());
 }
 
 void loop() {
   static size_t sample_index = 0;
   static size_t samples_in_batch = 0;
-  static float   frame_buf[FLOATS_PER_NOTIFICATION];
+  static uint8_t frame_bytes[(FLOATS_PER_NOTIFICATION * sizeof(float)) + 4];
 
   const uint16_t BYTES_PER_CHUNK = FLOATS_PER_NOTIFICATION * sizeof(float);
 
   // NEW: read one framed block from USB and forward it
   uint8_t type;
   uint16_t len;
-  if (readFrameUSB(type, reinterpret_cast<uint8_t*>(frame_buf), len)) {
-    if (type == TYPE_DATA && len == BYTES_PER_CHUNK) {
-      sendChunk(reinterpret_cast<const uint8_t*>(frame_buf), BYTES_PER_CHUNK);
-      samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
+  if (readFrameUSB(type, frame_bytes, len)) {
+    USB_UART.println("Ok readFrameUSB");
+    if (type == TYPE_DATA) {
+      if (len == BYTES_PER_CHUNK) {
+        // no noise header → forward as-is
+        sendChunk(frame_bytes, BYTES_PER_CHUNK);
+        samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
+      } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
+        // first 4 bytes = noise_db (float32 LE)
+        float noise_db;
+        memcpy(&noise_db, frame_bytes, 4);
+        float* data = reinterpret_cast<float*>(frame_bytes + 4);
+        // 0 dB → no noise (common expectation)
+        float sigma = powf(10.0f, noise_db / 20.0f);
+        for (uint16_t i = 0; i < (BYTES_PER_CHUNK / sizeof(float)); i++) {
+          data[i] += sigma * gauss_rand();
+        }
+        sendChunk(reinterpret_cast<const uint8_t*>(data), BYTES_PER_CHUNK);
+        samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
+      }
     }
   }
 

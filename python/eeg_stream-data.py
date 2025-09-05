@@ -102,13 +102,14 @@ def main():
     ap.add_argument("-f","--file", default="data/data.bin", help="Path to data.bin (default: data/data.bin)")
     ap.add_argument("--include-label", action="store_true",
                     help="Append int32 label after each 18-float sample (default: off)", default=False)
-    ap.add_argument("--chunk-samples", type=int, default=2,
+    ap.add_argument("--chunk-samples", type=int, default=8,
                     help="How many samples to batch per write (default: 2)")
     ap.add_argument("--delay-ms", type=float, default=5.0,
                     help="Delay between writes in milliseconds (pacing, default: 5.0)")
     ap.add_argument("--write-timeout", type=float, default=2.0, help="Serial write timeout (s)")
     ap.add_argument("--xonxoff", action="store_true", help="Enable software flow control")
     ap.add_argument("--rtscts", action="store_true", help="Enable hardware flow control")
+    ap.add_argument("-n", "--noise-db", type=float, default=0.0, help="White Gaussian noise level in dB (float32 sent in header)")
     args = ap.parse_args()
 
     # Load container
@@ -138,12 +139,15 @@ def main():
         while True:
             # batch a few samples per write to reduce syscalls
             buf = bytearray()
+            buf += struct.pack("<f", float(args.noise_db))
             for _ in range(args.chunk_samples):
                 buf += next(sampler)
             # Write robustly (handle partial writes)
             c = crc8(buf)
-            f0, f1, f2, f3 = struct.unpack_from("<ffff", buf, 0)
-            print(f"LAPTOP {len(buf)}B crc8=0x{c:02X} first4f=[{f0:.6f},{f1:.6f},{f2:.6f},{f3:.6f}]")
+            # print first 4 floats of the *data* (skip 4B noise header)
+            off = 4
+            f0, f1, f2, f3 = struct.unpack_from("<ffff", buf, off)
+            print(f"LAPTOP {len(buf)}B crc8=0x{c:02X} noise_db={args.noise_db:+.2f}dB first4f=[{f0:.6f},{f1:.6f},{f2:.6f},{f3:.6f}]")
 
             # send one framed packet over USB CDC
             send_framed(ser, buf)
@@ -158,6 +162,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
 
