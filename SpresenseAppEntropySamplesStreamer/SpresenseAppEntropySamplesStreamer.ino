@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include "signal_proc.h"
+#include "data.h"
+#include <LowPower.h>
 
 //#define TF_LITE_STRIP_ERROR_STRINGS
 
@@ -15,8 +17,21 @@
 
 #define DEBUG_ALLOCATE_TENSORS 0
 #define PRINT_RECEIVED_FLOATS 0
-#define PRINT_LOGITS 1
-#define PRINT_ENTROPY 1
+#define PRINT_LOGITS 0
+#define PRINT_ENTROPY 0
+#define PRINT_PREDICTION 0 
+#define PRINT_TIMINGS 0
+
+// Timing constants
+#define WINDOW_TOTAL_TIME_MS 4000
+#define SEND_DATA_MS 1647
+#define INFERENCE_AND_ENTROPY_MS 973
+#define TOTAL_TIME_SENT (WINDOW_TOTAL_TIME_MS - SEND_DATA_MS - INFERENCE_AND_ENTROPY_MS)
+#define SLEEP_TIME_SENT ((TOTAL_TIME_SENT / 1000) * 1000)
+#define POLL_TIME_SENT  (TOTAL_TIME_SENT % 1000)
+#define TOTAL_TIME_NOT_SENT (WINDOW_TOTAL_TIME_MS - INFERENCE_AND_ENTROPY_MS)
+#define SLEEP_TIME_NOT_SENT ((TOTAL_TIME_NOT_SENT / 1000) * 1000)
+#define POLL_TIME_NOT_SENT  (TOTAL_TIME_NOT_SENT % 1000)
 
 // Tensor arena 
 #define ARENA_KB 176
@@ -34,11 +49,15 @@ static float g_in_scale = 1.f;  // input quant scale (if int8)
 static int   g_in_zp    = 0;    // input zero-point (if int8)
 static uint32_t g_window_id = 0;
 static bool g_requested = false;
+#if PRINT_TIMINGS
+static uint32_t t_us      = 0; 
+#endif
+#if DATA_FROM_MEMORY
+static bool sent_window = false;
+#endif
 
 // ====== Constants ======
-#define NOTIFY_INTERVAL_NORMAL       150
-#define NOTIFY_INTERVAL_LOW_POWER    1000
-#define NOTIFY_INTERVAL_PERFORMANCE  200
+#define NOTIFY_INTERVAL              1
 #define SAMPLE_BATCH_SIZE            1024
 #define FLOATS_PER_SAMPLE            18
 #define SAMPLES_PER_NOTIFICATION     2 // chunk samples
@@ -52,12 +71,36 @@ static bool g_requested = false;
 // Samples with an entropy bigger than this value will be forwarded to the SeizureGuard app.
 #define ENTROPY_THRESHOLD_BITS 0.0001f
 
+#define SEND_ENTROPY 0 // set to zero to send at sepcific intervals regardless of entropy
+#define SEND_WINDOW_RATE 10 // send one window every N windows (if SEND_ENTROPY=0)
+
 // UART framing (must match nRF side)
 static const uint8_t HDR = 0xAA;
 static const uint8_t TYPE_DATA = 0xD1;
 
 #define USB_UART Serial
 #define NRF_UART Serial2
+
+// ===== Idle power mode selection =====
+#define IDLE_POWER_POLLING     0
+#define IDLE_POWER_SLEEP       1
+#define IDLE_POWER_COLD_SLEEP  2 // this re-calls setup()
+#define IDLE_POWER_DEEP_SLEEP  3 // this re-calls setup()
+#define IDLE_POWER_MODE    IDLE_POWER_SLEEP
+
+static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrapper
+#if (IDLE_POWER_MODE == IDLE_POWER_POLLING)
+  delay(ms);
+#elif (IDLE_POWER_MODE == IDLE_POWER_SLEEP)
+  LowPower.sleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP)
+  LowPower.coldSleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP)
+  (void)ms; LowPower.deepSleep( ms/1000 );            // note: may not return
+#else
+  delay(ms);
+#endif
+}
 
 #define REQUEST_SAMPLES USB_UART.println("REQ 1024");
 
@@ -177,15 +220,33 @@ bool readFrameUSB(uint8_t& type, uint8_t* buf, uint16_t& len) {
     while ((d = USB_UART.read()) != -1) { 
       if ((uint8_t)d == HDR) break; 
     }
-    return false; 
+    return false;
   }
   len = need;
   return true;
 }
 
+static inline bool readFrameSource(uint8_t& type, uint8_t* buf, uint16_t& len) {
+#if DATA_FROM_MEMORY
+  // Synthesize a TYPE_DATA frame of exactly FLOATS_PER_NOTIFICATION floats.
+  const uint16_t need = (FLOATS_PER_NOTIFICATION * sizeof(float));
+  float* dst = reinterpret_cast<float*>(buf);
+  static size_t data_idx = 0;
+  for (size_t i = 0; i < FLOATS_PER_NOTIFICATION; ++i) {
+    dst[i] = EEG_DATA[data_idx++];
+    if (data_idx >= (size_t)EEG_DATA_LENGTH_FLOATS) data_idx = 0; // rotate
+  }
+  type = TYPE_DATA;
+  len  = need;
+  return true;
+#else
+  return readFrameUSB(type, buf, len);
+#endif
+}
+
 void setup() {
-  USB_UART.begin(1152000); // USB (laptop) to SpreSense
-  NRF_UART.begin(115200);//(460800);
+  USB_UART.begin(921600); // USB (laptop) to SpreSense
+  NRF_UART.begin(460800);
 
   randomSeed((uint32_t)micros());
 
@@ -268,6 +329,12 @@ void setup() {
 
 void loop() {
 
+#if PRINT_TIMINGS
+  if(g_t_filled == 0) {
+    t_us = micros();
+  }
+#endif
+
   if (g_t_filled == 0 && !g_requested) {
     g_requested = true;
     REQUEST_SAMPLES
@@ -282,7 +349,7 @@ void loop() {
   // read one framed block from USB and forward it
   uint8_t type;
   uint16_t len;
-  if (readFrameUSB(type, frame_bytes, len)) {
+  if (readFrameSource(type, frame_bytes, len)) {
     if (type == TYPE_DATA) {
       if (len == BYTES_PER_CHUNK) {
         // no noise header → treat as-is
@@ -363,6 +430,11 @@ void loop() {
 
   // When we have 1024 time-steps (each with 18 floats), run inference (UPDATED)
   if (g_t_filled >= SAMPLE_BATCH_SIZE) {
+  #if PRINT_TIMINGS
+      t_us = micros() - t_us;
+      USB_UART.print("Read data time (us): "); USB_UART.println(t_us);
+      t_us = micros();
+  #endif
     int cls = 0;
     float entropy_bits = 0.0f;
     int32_t pred_val = 0;
@@ -398,31 +470,43 @@ void loop() {
           float plog2p = (p <= eps) ? 0.0f : p * (logf(p) / logf(2.0f));
           entropy_bits -= plog2p;
         }
-#if PRINT_LOGITS
-        delay(200);
-        USB_UART.print("LOGITS "); USB_UART.print(s*(out->data.int8[0]-zp),6);
-        USB_UART.print(" ");       USB_UART.println(s*(out->data.int8[1]-zp),6);
-        delay(200);
-#endif
-#if PRINT_ENTROPY
-        delay(200);
-        USB_UART.print("ENTROPY_BITS "); USB_UART.println(entropy_bits, 8);
-        delay(200);
-#endif
+        #if PRINT_LOGITS
+                delay(200);
+                USB_UART.print("LOGITS "); USB_UART.print(s*(out->data.int8[0]-zp),6);
+                USB_UART.print(" ");       USB_UART.println(s*(out->data.int8[1]-zp),6);
+                delay(200);
+        #endif
+        #if PRINT_ENTROPY
+                delay(200);
+                USB_UART.print("ENTROPY_BITS "); USB_UART.println(entropy_bits, 8);
+                delay(200);
+        #endif
       } 
       else USB_UART.println("Unsupported output dtype");
       pred_val = (int32_t)cls;
 
-      USB_UART.print("PRED,");
-      USB_UART.print(g_window_id);
-      USB_UART.print(",");
-      USB_UART.println(cls);    
-      USB_UART.println(cls);
+      #if PRINT_PREDICTION
+            USB_UART.print("PRED,");
+            USB_UART.print(g_window_id);
+            USB_UART.print(",");
+            USB_UART.println(cls);    
+            USB_UART.println(cls);
+      #endif
     }
 
-    // Conditional BLE forward of the just-processed window
-    if ( (entropy_bits > ENTROPY_THRESHOLD_BITS) || (cls == 1) ) {
-    //if(1){ // DEBUG
+    #if PRINT_TIMINGS
+        t_us = micros() - t_us;
+        USB_UART.print("Inference&entropy time (us): "); USB_UART.println(t_us);
+        t_us = micros();
+    #endif
+
+        // Conditional BLE forward of the just-processed window
+    #if SEND_ENTROPY
+        if ( (entropy_bits > ENTROPY_THRESHOLD_BITS) || (cls == 1) ) {
+    #else
+        sent_window = (g_window_id % SEND_WINDOW_RATE) == 0 ;
+        if (sent_window) {
+    #endif
       // Reconstruct float chunks directly from the quantized input tensor.
       // Layout used above: idx = ch * INPUT_T + t  for int8 input.
       const uint16_t BYTES_PER_CHUNK = FLOATS_PER_NOTIFICATION * sizeof(float);
@@ -443,8 +527,23 @@ void loop() {
         sendChunk(reinterpret_cast<const uint8_t*>(chunk), BYTES_PER_CHUNK);
       }
       sendChunk(reinterpret_cast<const uint8_t*>(&pred_val), static_cast<uint16_t>(sizeof(pred_val)));
-      delay(300);
     }
+#if PRINT_TIMINGS
+    t_us = micros() - t_us;
+    USB_UART.print("Send data time (us): "); USB_UART.println(t_us);
+#endif
+    #if !DATA_FROM_MEMORY
+        delay(NOTIFY_INTERVAL);
+    #else
+        if(sent_window){
+          delay(POLL_TIME_SENT);
+          IDLE_WAIT_MS(SLEEP_TIME_SENT);
+        }
+        else{
+          delay(POLL_TIME_NOT_SENT);
+          IDLE_WAIT_MS(SLEEP_TIME_NOT_SENT);
+        }
+    #endif
 
     // reset buffer for next window
     g_t_filled = 0;

@@ -90,6 +90,75 @@ def compare_torch_vs_tflite(model, tflite_path, batch_x, top_k=1):
         print(f"[{i}] torch={torch_pred[i]}  tflite={tflite_pred[i]}  "
               f"torch_logits={torch_logits[i].tolist()}  "
               f"tflite_logits={tflite_logits[i].tolist()}")
+        
+# --- header generation for Arduino input data ---
+def generate_data_header(bin_path="data/data.bin",
+                         header_path="data/data.h",
+                         total_floats=1024*18):
+    """
+    Create an Arduino header with input data in the exact order used by the serial streamer:
+    sample-major order, 18 floats per sample (channels 0..17), time increasing within each window.
+    The header is wrapped in a compile-time switch:
+        #define DATA_FROM_MEMORY 0
+        #if DATA_FROM_MEMORY
+            static const float EEG_DATA[] = { ... };
+        #endif
+    """
+    try:
+        import numpy as np
+        from pathlib import Path
+        from utils.tools import load_arrays_and_labels_from_bin
+
+        # Load arrays (expecting [N,18,1024] or [N,1024,18])
+        res = load_arrays_and_labels_from_bin(bin_path)
+        x = res[0] if (isinstance(res, tuple) and len(res) == 2) else res
+        if x is None or getattr(x, "ndim", None) != 3:
+            print(f"Header generation skipped: unexpected data from {bin_path} (got {type(x)})")
+            return
+
+        # Make sure layout matches the streaming code (eeg_stream_gui): [N,1024,18]
+        if x.shape[1] == 18 and x.shape[2] == 1024:
+            eeg = np.transpose(x.astype(np.float32, copy=False), (0, 2, 1))
+        elif x.shape[1] == 1024 and x.shape[2] == 18:
+            eeg = x.astype(np.float32, copy=False)
+        else:
+            print(f"Header generation skipped: unsupported shape {x.shape}")
+            return
+
+        needed = int(total_floats)
+        out = []
+        a, s = 0, 0  # window index, sample index within window
+        # Flatten in the exact streaming order: eeg[a, s, :] -> 18 floats per sample
+        while len(out) < needed and a < eeg.shape[0]:
+            out.extend(eeg[a, s, :].tolist())
+            s += 1
+            if s >= eeg.shape[1]:
+                s = 0
+                a += 1
+
+        # If file is shorter than requested, pad with zeros to requested length.
+        if len(out) < needed:
+            out.extend([0.0] * (needed - len(out)))
+
+        os.makedirs(os.path.dirname(header_path), exist_ok=True)
+        with open(header_path, "w") as h:
+            h.write("// Auto-generated with the script python/inference.py\n")
+            h.write("#pragma once\n")
+            h.write("#define DATA_FROM_MEMORY 0\n\n")
+            h.write("#if DATA_FROM_MEMORY\n")
+            h.write(f"static const unsigned int EEG_DATA_LENGTH_FLOATS = {needed}u;\n")
+            h.write(f"static const unsigned int EEG_DATA_LENGTH_BYTES  = {needed}u * sizeof(float);\n")
+            h.write("static const float EEG_DATA[] = {")
+            for i, v in enumerate(out):
+                if i % 12 == 0:
+                    h.write("\n ")
+                # Use float literals; 8 sig figs keeps file size reasonable while preserving fp32 intent.
+                h.write(f"{float(np.float32(v)):.8g}f, ")
+            h.write("\n};\n")
+            h.write("#endif // DATA_FROM_MEMORY\n")
+        print(f"Data header exported to {header_path} with {needed} floats.")
+    except Exception as e:
+        print(f"Header generation failed: {e}")
 
 # %%
 def main():
@@ -98,6 +167,18 @@ def main():
 
     data_file = "data/data.bin"
     data, labels = load_arrays_and_labels_from_bin(data_file)
+
+    # Added: generate Arduino header with input data ---
+    try:
+        # You can override the float count via env var HEADER_TOTAL_FLOATS
+        header_total_windows = 0.2
+        _total = int(18*10)#int(header_total_windows * 1024 * 18)
+        generate_data_header(bin_path=data_file,
+                             header_path="data/data.h",
+                             total_floats=_total)
+    except Exception as _e:
+        print(f"Data header generation skipped: {_e}")
+
 
     # Instantiate the dataset
     seizure_dataset = SeizureDataset(data=data, labels=labels)

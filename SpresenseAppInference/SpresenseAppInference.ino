@@ -13,10 +13,36 @@
 #include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "tensorflow/lite/micro/system_setup.h"
 
+#include "data.h"
+#include <LowPower.h>
+
 #define DEBUG_ALLOCATE_TENSORS 0
 #define PRINT_RECEIVED_FLOATS 0
-#define PRINT_LOGITS 1
-#define PRINT_ENTROPY 1
+#define PRINT_LOGITS 0
+#define PRINT_ENTROPY 0
+#define PRINT_PREDICTION 0 
+#define PRINT_INFERENCE_TIME 0
+
+// ===== Idle power mode selection =====
+#define IDLE_POWER_POLLING     0
+#define IDLE_POWER_SLEEP       1
+#define IDLE_POWER_COLD_SLEEP  2 // this re-calls setup()
+#define IDLE_POWER_DEEP_SLEEP  3 // this re-calls setup()
+#define IDLE_POWER_MODE    IDLE_POWER_COLD_SLEEP
+
+static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrapper
+#if (IDLE_POWER_MODE == IDLE_POWER_POLLING)
+  delay(ms);
+#elif (IDLE_POWER_MODE == IDLE_POWER_SLEEP)
+  LowPower.sleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP)
+  LowPower.coldSleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP)
+  (void)ms; LowPower.deepSleep( ms/1000 );            // note: may not return
+#else
+  delay(ms);
+#endif
+}
 
 // Tensor arena 
 #define ARENA_KB 176
@@ -35,29 +61,28 @@ static int   g_in_zp    = 0;    // input zero-point (if int8)
 static uint32_t g_window_id = 0;
 static bool g_requested = false;
 
+#if PRINT_INFERENCE_TIME
+static uint32_t t_us      = 0; 
+#endif
+
 // ====== Constants ======
-#define NOTIFY_INTERVAL_NORMAL       150
-#define NOTIFY_INTERVAL_LOW_POWER    1000
-#define NOTIFY_INTERVAL_PERFORMANCE  200
+#define NOTIFY_INTERVAL              1
 #define SAMPLE_BATCH_SIZE            1024
 #define FLOATS_PER_SAMPLE            18
-#define SAMPLES_PER_NOTIFICATION     16 // chunk samples
+#define SAMPLES_PER_NOTIFICATION     2 // chunk samples
 #define FLOATS_PER_NOTIFICATION      (FLOATS_PER_SAMPLE*SAMPLES_PER_NOTIFICATION)
 
 // === Model input layout === [1, C, T] -> linear index = ch*INPUT_T + t
 #define INPUT_C        18
 #define INPUT_T        1024
 
-// Entropy threshold (bits). max is 1.0 bit when p=[0.5,0.5].
-#define ENTROPY_THRESHOLD_BITS 0.40f
-
 // UART framing (must match nRF side)
 static const uint8_t HDR = 0xAA;
 static const uint8_t TYPE_DATA = 0xD1;
 
 #define USB_UART Serial
-#define NRF_UART Serial2
 
+// Request to host
 #define REQUEST_SAMPLES USB_UART.println("REQ 1024");
 
 #if DEBUG_ALLOCATE_TENSORS
@@ -161,17 +186,40 @@ bool readFrameUSB(uint8_t& type, uint8_t* buf, uint16_t& len) {
     USB_UART.print("USB_UART: checksum mismatch rx=0x"); USB_UART.print(chk, HEX);
     USB_UART.print(" calc=0x"); USB_UART.println(x, HEX);    
     int d = -1;
-   while ((d = USB_UART.read()) != -1) { 
-    if ((uint8_t)d == HDR) break; 
-  }
-    return false; 
+    while ((d = USB_UART.read()) != -1) { 
+      if ((uint8_t)d == HDR) break; 
+    }
+    return false;
   }
   len = need;
   return true;
 }
 
+static inline bool readFrameSource(uint8_t& type, uint8_t* buf, uint16_t& len) {
+#if DATA_FROM_MEMORY
+  // Synthesize a TYPE_DATA frame of exactly FLOATS_PER_NOTIFICATION floats.
+  const uint16_t need = (FLOATS_PER_NOTIFICATION * sizeof(float));
+  float* dst = reinterpret_cast<float*>(buf);
+  static size_t data_idx = 0;
+  for (size_t i = 0; i < FLOATS_PER_NOTIFICATION; ++i) {
+    dst[i] = EEG_DATA[data_idx++];
+    if (data_idx >= (size_t)EEG_DATA_LENGTH_FLOATS) data_idx = 0; // rotate
+  }
+  type = TYPE_DATA;
+  len  = need;
+  return true;
+#else
+  return readFrameUSB(type, buf, len);
+#endif
+}
+
 void setup() {
-  USB_UART.begin(1152000); // USB (laptop) to SpreSense
+
+  USB_UART.begin(921600); // USB (laptop) to SpreSense
+#if !(IDLE_POWER_MODE == IDLE_POWER_POLLING)
+  LowPower.begin();
+  //USB_UART.println("LowPower library intialized");
+#endif
 
   randomSeed((uint32_t)micros());
 
@@ -188,18 +236,18 @@ void setup() {
   g_resolver.AddRelu(); 
   g_resolver.AddQuantize();
   g_resolver.AddDequantize();
-  USB_UART.println("setup: ops registered");
+  //USB_UART.println("setup: ops registered");
 
   // TFLM init (ADDED)
   static tflite::MicroErrorReporter micro_error_reporter;
   g_error_reporter = &micro_error_reporter;
-  USB_UART.println("setup: target+reporter initialized");
+  //USB_UART.println("setup: target+reporter initialized");
   g_model = tflite::GetModel(base_pat_02_int8);
   if (g_model->version() != TFLITE_SCHEMA_VERSION) {
-    USB_UART.println("Model schema mismatch");
+    //USB_UART.println("Model schema mismatch");
     while (1) { delay(1000); }
   } else {
-    Serial.println("Model version: " + String(g_model->version()));
+    //USB_UART.println("Model version: " + String(g_model->version()));
   }
 #if DEBUG_ALLOCATE_TENSORS
   PrintOps(g_model);
@@ -209,17 +257,17 @@ void setup() {
   static tflite::MicroInterpreter s_interpreter(
       g_model, g_resolver, g_tensor_arena, kArenaSize, g_error_reporter);
   g_interpreter = &s_interpreter;
-  USB_UART.println("setup: interpreter constructed");
+  //USB_UART.println("setup: interpreter constructed");
 
   TfLiteStatus alloc_status = g_interpreter->AllocateTensors();
   if (alloc_status != kTfLiteOk) {
-    USB_UART.println("AllocateTensors failed: check ops vs. arena size");
+    //USB_UART.println("AllocateTensors failed: check ops vs. arena size");
     size_t used = g_interpreter->arena_used_bytes();
-    USB_UART.print("Bytes actually used = ");
-    USB_UART.println(used);
+    //USB_UART.print("Bytes actually used = ");
+    //USB_UART.println(used);
     return;
   } else {
-    Serial.println("AllocateTensor() Success");
+    //USB_UART.println("AllocateTensor() Success");
   }
 
   g_input  = g_interpreter->input(0);
@@ -227,36 +275,44 @@ void setup() {
   if (g_input->type == kTfLiteInt8) {
     g_in_scale = g_input->params.scale;
     g_in_zp    = g_input->params.zero_point;
-    USB_UART.print("in.scale = "); USB_UART.println(g_in_scale, 7);
-    USB_UART.print("in.zp    = "); USB_UART.println(g_in_zp);
+    //USB_UART.print("in.scale = "); //USB_UART.println(g_in_scale, 7);
+    //USB_UART.print("in.zp    = "); //USB_UART.println(g_in_zp);
   }
   g_t_filled = 0;
-  USB_UART.println("setup: tensors cached; entering loop");
+  //USB_UART.println("setup: tensors cached; entering loop");
 
   // input size and type check
-  USB_UART.print("input dims (size="); USB_UART.print(g_input->dims->size); USB_UART.println(")");
+  //USB_UART.print("input dims (size="); //USB_UART.print(g_input->dims->size); //USB_UART.println(")");
   for (int i = 0; i < g_input->dims->size; ++i) {
-    USB_UART.print("  dim["); USB_UART.print(i); USB_UART.print("] = ");
-    USB_UART.println(g_input->dims->data[i]);
+    //USB_UART.print("  dim["); //USB_UART.print(i); //USB_UART.print("] = ");
+    //USB_UART.println(g_input->dims->data[i]);
     delay(200);
   }
-  USB_UART.print("input type = ");
-  USB_UART.println(g_input->type == kTfLiteInt8 ? "int8" :
-                  "not supported!");
-  USB_UART.print("output type = ");
-  USB_UART.println(g_output->type == kTfLiteInt8 ? "int8" :
-                  "not supported!");
+  //USB_UART.print("input type = ");
+  //USB_UART.println(g_input->type == kTfLiteInt8 ? "int8" :
+                  //"not supported!");
+  //USB_UART.print("output type = ");
+  //USB_UART.println(g_output->type == kTfLiteInt8 ? "int8" :
+                  //"not supported!");
 
   g_requested = true;
+#if !DATA_FROM_MEMORY
   REQUEST_SAMPLES
+#endif
 
 }
 
 void loop() {
 
+#if PRINT_INFERENCE_TIME
+  t_us = micros();
+#endif
+
   if (g_t_filled == 0 && !g_requested) {
     g_requested = true;
+#if !DATA_FROM_MEMORY
     REQUEST_SAMPLES
+#endif
   }
 
   static size_t sample_index = 0;
@@ -265,10 +321,10 @@ void loop() {
 
   const uint16_t BYTES_PER_CHUNK = FLOATS_PER_NOTIFICATION * sizeof(float);
 
-  // NEW: read one framed block from USB and forward it
+  // read one framed block from USB and forward it
   uint8_t type;
   uint16_t len;
-  if (readFrameUSB(type, frame_bytes, len)) {
+  if (readFrameSource(type, frame_bytes, len)) {
     if (type == TYPE_DATA) {
       if (len == BYTES_PER_CHUNK) {
         // no noise header → treat as-is
@@ -284,27 +340,26 @@ void loop() {
 #endif
 
         // Append 2 time-steps (each time-step has 18 floats)
-      if (g_t_filled + SAMPLES_PER_NOTIFICATION <= SAMPLE_BATCH_SIZE) {
-        if (g_input->type == kTfLiteInt8) {
-          int8_t* in8 = g_input->data.int8;
-          for (size_t s = 0; s < SAMPLES_PER_NOTIFICATION; ++s) {
-            size_t t_base = (g_t_filled + s);
-            size_t src    = s * FLOATS_PER_SAMPLE;
-            for (size_t c = 0; c < FLOATS_PER_SAMPLE; ++c) {
-              size_t t   = t_base;
-              size_t ch  = c;
-              size_t idx = ch * INPUT_T + t;        // [1, C, T]
-              //size_t idx = t * INPUT_C + ch; 
-              int q = (int)lrintf(data[src + c] / g_in_scale) + g_in_zp;
-              if (q < -128) q = -128; 
-              else if (q > 127) q = 127;
-              in8[idx] = (int8_t)q;
+        if (g_t_filled + SAMPLES_PER_NOTIFICATION <= SAMPLE_BATCH_SIZE) {
+          if (g_input->type == kTfLiteInt8) {
+            int8_t* in8 = g_input->data.int8;
+            for (size_t s = 0; s < SAMPLES_PER_NOTIFICATION; ++s) {
+              size_t t_base = (g_t_filled + s);
+              size_t src    = s * FLOATS_PER_SAMPLE;
+              for (size_t c = 0; c < FLOATS_PER_SAMPLE; ++c) {
+                size_t t   = t_base;
+                size_t ch  = c;
+                size_t idx = ch * INPUT_T + t;        // [1, C, T]
+                int q = (int)lrintf(data[src + c] / g_in_scale) + g_in_zp;
+                if (q < -128) q = -128; 
+                else if (q > 127) q = 127;
+                in8[idx] = (int8_t)q;
+              }
             }
-          }
-        } 
-        else USB_UART.println("Unsupported output dtype");
-        g_t_filled += SAMPLES_PER_NOTIFICATION;
-      }
+          } 
+          else USB_UART.println("Unsupported output dtype");
+          g_t_filled += SAMPLES_PER_NOTIFICATION;
+        }
         samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
       } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
         // first 4 bytes = noise_db (float32 LE)
@@ -326,7 +381,7 @@ void loop() {
         for (uint16_t i = 0; i < (BYTES_PER_CHUNK / sizeof(float)); i++) {
           data[i] += sigma * gauss_rand();
         }
-        // Append noisy data (2 time-steps)
+
         if (g_t_filled + SAMPLES_PER_NOTIFICATION <= SAMPLE_BATCH_SIZE) {
           int8_t* in8 = g_input->data.int8;
           for (size_t s = 0; s < SAMPLES_PER_NOTIFICATION; ++s) {
@@ -335,9 +390,8 @@ void loop() {
             for (size_t c = 0; c < FLOATS_PER_SAMPLE; ++c) {
               size_t t   = t_base;
               size_t ch  = c;
-            size_t idx = ch * INPUT_T + t;        // [1, C, T]
-            //size_t idx = t * INPUT_C + ch;                 
-            int q = (int)lrintf(data[src + c] / g_in_scale) + g_in_zp;
+              size_t idx = ch * INPUT_T + t;        // [1, C, T]
+              int q = (int)lrintf(data[src + c] / g_in_scale) + g_in_zp;
               if (q < -128) q = -128; else if (q > 127) q = 127;
               in8[idx] = (int8_t)q;
             }
@@ -351,13 +405,14 @@ void loop() {
 
   // When we have 1024 time-steps (each with 18 floats), run inference (UPDATED)
   if (g_t_filled >= SAMPLE_BATCH_SIZE) {
+    int cls = 0;
+    int32_t pred_val = 0;
+
     if (g_interpreter->Invoke() != kTfLiteOk) {
       USB_UART.println("Invoke failed");
     } else {
       // Read output, pick argmax (assume 2 classes)
       const TfLiteTensor* out = g_output;
-      int cls = 0;
-      float entropy_bits = 0.0f;
 
       if (out->type == kTfLiteInt8) {
         float s = out->params.scale;
@@ -371,40 +426,24 @@ void loop() {
           float v = s * (float)(d[i] - zp);
           if (v > best) { best = v; cls = i; }
         }
-        // predictive entropy H = -sum p log2 p
-        // 1) gather logits and subtract max for numerical stability
-        float sum_exp = 0.0f;
-        for (int i = 0; i < out_len; ++i) {
-          float v = s * (float)(d[i] - zp);
-          sum_exp += expf(v - best);
-        }
-        // 2) compute probabilities and entropy in bits
-        const float eps = 1e-12f;
-        for (int i = 0; i < out_len; ++i) {
-          float v = s * (float)(d[i] - zp);
-          float p = expf(v - best) / sum_exp;
-          float plog2p = (p <= eps) ? 0.0f : p * (logf(p) / logf(2.0f));
-          entropy_bits -= plog2p;
-        }
+
 #if PRINT_LOGITS
         delay(200);
         USB_UART.print("LOGITS "); USB_UART.print(s*(out->data.int8[0]-zp),6);
         USB_UART.print(" ");       USB_UART.println(s*(out->data.int8[1]-zp),6);
         delay(200);
 #endif
-#if PRINT_ENTROPY
-        delay(200);
-        USB_UART.print("ENTROPY_BITS "); USB_UART.println(entropy_bits, 8);
-        delay(200);
-#endif
       } 
       else USB_UART.println("Unsupported output dtype");
+      pred_val = (int32_t)cls;
 
+#if PRINT_PREDICTION
       USB_UART.print("PRED,");
       USB_UART.print(g_window_id);
       USB_UART.print(",");
       USB_UART.println(cls);    
       USB_UART.println(cls);
+#endif
     }
 
     // reset buffer for next window
@@ -412,12 +451,21 @@ void loop() {
     samples_in_batch = 0;
     g_window_id++;
     g_requested = true;
+#if !DATA_FROM_MEMORY
     REQUEST_SAMPLES
+#endif
   }
 
   // Batch rollover pause behavior
   if (samples_in_batch >= SAMPLE_BATCH_SIZE) {
     samples_in_batch = 0;
   }
+
+#if PRINT_INFERENCE_TIME
+      t_us = micros() - t_us;
+      USB_UART.print("Inference time (us): "); USB_UART.println(t_us);
+#endif
+
+  IDLE_WAIT_MS(4000);
 
 }

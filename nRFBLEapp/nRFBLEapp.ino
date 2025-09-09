@@ -5,9 +5,10 @@ extern "C" {
   #include "ble_gatt.h"
 }
 
+#define BLE_IDLE 0
 
 // ====== Constants ======
-#define NOTIFY_INTERVAL              1
+#define NOTIFY_INTERVAL              1 // ms
 #define FLOATS_PER_SAMPLE            18
 #define SAMPLES_PER_NOTIFICATION     2 // chunk samples
 #define FLOATS_PER_NOTIFICATION      (FLOATS_PER_SAMPLE*SAMPLES_PER_NOTIFICATION)  // 72 floats per notification (same as main.c)
@@ -48,6 +49,18 @@ static int32_t  g_pred_val = 0;
 
 #define SP_UART Serial1
 #define PRINT_UART Serial
+//#define PROFILE_TIMING
+
+#ifdef PROFILE_TIMING
+// timing (microseconds)
+static uint32_t t_uart_begin_us      = 0;  // when first chunk of a batch is seen
+static uint32_t t_uart_end_us        = 0;  // when batch becomes full
+static uint32_t t_ble_begin_us       = 0;  // when BLE forwarding of batch starts
+static uint32_t t_ble_end_us         = 0;  // when BLE forwarding of batch ends
+static uint32_t t_prev_ble_end_us    = 0;  // last BLE end time (to compute gap)
+static bool     timing_batch_active  = false;
+static bool     timing_ble_active    = false;
+#endif
 
 #define PRINT_DATA 0
 
@@ -81,7 +94,7 @@ void startAdv() {
 
 void setup() {
   // Serial from Spresense
-  SP_UART.begin(115200);//(460800);
+  SP_UART.begin(460800);
   SP_UART.setTimeout(1); 
   PRINT_UART.begin(115200);
   while (!Serial) { delay(10); }
@@ -103,7 +116,6 @@ void setup() {
   eegDataChar.setCccdWriteCallback(ccc_cb); 
   eegDataChar.setMaxLen(244); 
   eegDataChar.setFixedLen(FLOATS_PER_NOTIFICATION * sizeof(float));
-  //eegDataChar.setFixedLen(20);
   eegDataChar.begin();
   
   // Config characteristic: Write / Write Without Resp, 1 byte
@@ -160,17 +172,13 @@ void connect_callback(uint16_t conn_handle)
 }
 
 void loop() {
-  static uint32_t lastTick = 0;
+#if !BLE_IDLE
   if (!device_connected || !notifications_enabled) {
-    delay(50); 
+    delay(50); // TODO instead of this polling use the wait for event functions
     return; 
   }
-
-  uint32_t now = millis();
-  if (now < next_due) return;
-
   sendOneNotificationFromUART();
-  next_due = now + NOTIFY_INTERVAL;
+#endif
 }
 
 // ========== Callbacks ==========
@@ -191,9 +199,10 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
   // 1) sync to header
   int c = -1;
   while (true) {
-    if (millis() - t0 > 1500) { // timeout
+    if (millis() - t0 > 4000) { // timeout
       len = 0; 
       type = 0; 
+      //PRINT_UART.println("First millis() - t0 > 4000");
       return false; 
     }
     if (SP_UART.available() == 0) { /*delay(1);*/ continue; }
@@ -202,10 +211,10 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
   }
   // 2) read type + len (LSB, MSB)
   while (SP_UART.available() < 3) { 
-    if (millis() - t0 > 1500) { 
+    if (millis() - t0 > 4000) { 
       len = 0; 
       type = 0; 
-      PRINT_UART.println("Second millis() - t0 > 1500");
+      //PRINT_UART.println("Second millis() - t0 > 4000");
       return false; 
     } 
     /*delay(1);*/ 
@@ -216,7 +225,7 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
   uint16_t need = (uint16_t)l0 | ((uint16_t)l1 << 8);
   // sanity: don't overflow txbuf
   if (need > (FLOATS_PER_NOTIFICATION * sizeof(float))) {
-    PRINT_UART.println("UART len too big");
+    //PRINT_UART.println("UART len too big");
     len = 0; 
     type = 0; 
     return false;
@@ -227,10 +236,10 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
     int n = SP_UART.readBytes(buf + have, need - have);
     if (n > 0) have += (uint16_t)n;
     else { 
-      if (millis() - t0 > 1500) { 
+      if (millis() - t0 > 4000) { 
         len = 0; 
         type = 0; 
-        PRINT_UART.println("Third millis() - t0 > 1500");
+        //PRINT_UART.println("Third millis() - t0 > 4000");
         return false; 
       } 
       /*delay(1);*/ 
@@ -238,10 +247,10 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
   }
   // 4) read checksum
   while (SP_UART.available() == 0) { 
-    if (millis() - t0 > 1500) { 
+    if (millis() - t0 > 4000) { 
       len = 0; 
       type = 0; 
-      PRINT_UART.println("Fourth millis() - t0 > 1500");
+      //PRINT_UART.println("Fourth millis() - t0 > 4000");
       return false; 
     } 
     /*delay(1);*/ 
@@ -251,8 +260,8 @@ bool readFrame(uint8_t& type, uint8_t* buf, uint16_t& len) {
   uint8_t x = 0;
   for (uint16_t i = 0; i < need; i++) x ^= buf[i];
   if (x != chk) {
-    PRINT_UART.print("UART chk mismatch got=0x"); PRINT_UART.print(chk, HEX);
-    PRINT_UART.print(" calc=0x"); PRINT_UART.println(x, HEX);
+    //PRINT_UART.print("UART chk mismatch got=0x"); PRINT_UART.print(chk, HEX);
+    //PRINT_UART.print(" calc=0x"); PRINT_UART.println(x, HEX);
     len = 0; type = 0; return false;
   }
 
@@ -286,6 +295,12 @@ void sendOneNotificationFromUART() {
   // 1) If a batch forward is active, stream from g_batch first
   if (g_forward_active) {
     const uint8_t* src = reinterpret_cast<const uint8_t*>(g_batch);
+#ifdef PROFILE_TIMING
+    if (!timing_ble_active) {
+      timing_ble_active = true;
+      t_ble_begin_us = micros();
+    }
+#endif
     for (; g_forward_off < g_forward_end; g_forward_off += chunk) {
       uint16_t n = (g_forward_end - g_forward_off > chunk) ? chunk : (uint16_t)(g_forward_end - g_forward_off);
       if (!eegDataChar.notify(src + g_forward_off, n)) {
@@ -298,6 +313,16 @@ void sendOneNotificationFromUART() {
     g_forward_off = 0;
     g_forward_end = 0;
     g_batch_filled = 0;
+
+  #ifdef PROFILE_TIMING
+    t_ble_end_us = micros();
+    uint32_t uart_read_us = t_uart_end_us - t_uart_begin_us;
+    uint32_t ble_send_us  = t_ble_end_us  - t_ble_begin_us;
+    PRINT_UART.print("[PROFILE] UART read us: "); PRINT_UART.println(uart_read_us);
+    PRINT_UART.print("[PROFILE] BLE send  us: "); PRINT_UART.println(ble_send_us);
+    timing_ble_active = false;
+    t_prev_ble_end_us = t_ble_end_us;
+#endif
 
     // If we have a pending prediction value, send it now (4 bytes)
     if (g_pred_has) {
@@ -330,16 +355,35 @@ void sendOneNotificationFromUART() {
 
     // Two possible payload sizes: 144B chunks (2 samples*18 floats*4B) or 4B prediction
     if (len == (FLOATS_PER_NOTIFICATION * sizeof(float))) {
+
+#ifdef PROFILE_TIMING
+      if (g_batch_filled == 0 && !timing_batch_active) {
+        t_uart_begin_us = micros();
+        timing_batch_active = true;
+        if (t_prev_ble_end_us != 0) {
+          uint32_t gap_us = t_uart_begin_us - t_prev_ble_end_us;
+          PRINT_UART.print("[PROFILE] Gap endBLE->nextBatchStart us: "); PRINT_UART.println(gap_us);
+        }
+      }
+#endif
       // append the 2-sample chunk into the batch
       if (!append_chunk_to_batch(txbuf)) {
         // Batch is already full; start forwarding and leave this frame for next tick (rare)
         g_forward_active = true;
         g_forward_off = 0;
         g_forward_end = BATCH_BYTES;
+#ifdef PROFILE_TIMING
+        t_uart_end_us = micros();
+        timing_batch_active = false;
+#endif
         return;
       }
       // If batch just became full, switch to forward mode and return so next tick flushes
       if (g_batch_filled >= SAMPLE_BATCH_SIZE) {
+#ifdef PROFILE_TIMING
+        t_uart_end_us = micros();
+        timing_batch_active = false;
+#endif
         g_forward_active = true;
         g_forward_off = 0;
         g_forward_end = BATCH_BYTES;
@@ -374,7 +418,6 @@ void flushUartInput() {
     }
     /*delay(1);*/
   }
-  PRINT_UART.println("SP_UART RX flushed");
 }
 
 // Append a 2-sample (2*18 floats) chunk into g_batch at current fill position.

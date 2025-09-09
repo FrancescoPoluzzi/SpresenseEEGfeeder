@@ -1,34 +1,54 @@
 // SpresenseAppForwardStream.ino
-// Sends framed data chunks over UART to the nRF52840.
 
 #include <Arduino.h>
-#include "signal_proc.h"
+#include "data.h"
+#include <LowPower.h>
 
-// ====== Constants copied from main.c ======
-#define NOTIFY_INTERVAL_NORMAL       150
-#define NOTIFY_INTERVAL_LOW_POWER    1000
-#define NOTIFY_INTERVAL_PERFORMANCE  200
-#define SAMPLE_BATCH_SIZE            1024
-#define FLOATS_PER_SAMPLE            18
-#define FLOATS_PER_NOTIFICATION      (18*2)  // 72
+#define PRINT_FORWARD_TIME 0
+#if PRINT_FORWARD_TIME
+static uint32_t t_us      = 0; 
+#endif
+#define PRINT_RECEIVED_FLOATS 0
 
 // UART framing (must match nRF side)
 static const uint8_t HDR = 0xAA;
 static const uint8_t TYPE_DATA = 0xD1;
-
-static uint32_t notify_interval_ms = NOTIFY_INTERVAL_NORMAL;
+static size_t g_t_filled = 0; 
 
 #define USB_UART Serial
 #define NRF_UART Serial2
 
-void sendMode(uint8_t mode) {
-  NRF_UART.write(HDR); NRF_UART.write((uint8_t)0xE1);
-  NRF_UART.write((uint8_t)1); NRF_UART.write((uint8_t)0);
-  NRF_UART.write(mode);
-  NRF_UART.write(mode); // checksum
+// ====== Constants ======
+#define SAMPLE_BATCH_SIZE            1024
+#define FLOATS_PER_SAMPLE            18
+#define SAMPLES_PER_NOTIFICATION     2 // chunk samples
+#define FLOATS_PER_NOTIFICATION      (FLOATS_PER_SAMPLE*SAMPLES_PER_NOTIFICATION)
+
+// ===== Idle power mode selection =====
+#define IDLE_POWER_POLLING     0
+#define IDLE_POWER_SLEEP       1
+#define IDLE_POWER_COLD_SLEEP  2 // this re-calls setup()
+#define IDLE_POWER_DEEP_SLEEP  3 // this re-calls setup()
+#define IDLE_POWER_MODE    IDLE_POWER_SLEEP
+
+static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrapper
+#if (IDLE_POWER_MODE == IDLE_POWER_POLLING)
+  delay(ms);
+#elif (IDLE_POWER_MODE == IDLE_POWER_SLEEP)
+  LowPower.sleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP)
+  LowPower.coldSleep( ms/1000 );
+#elif (IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP)
+  (void)ms; LowPower.deepSleep( ms/1000 );            // note: may not return
+#else
+  delay(ms);
+#endif
 }
 
-void sendChunk(const uint8_t* payload, uint16_t len) {
+#define REQUEST_SAMPLES USB_UART.println("REQ 1024");
+
+// BLE/nRF chunk sender (same framing as ForwardStream)
+static void sendChunk(const uint8_t* payload, uint16_t len) {
   uint8_t chk = 0;
   for (uint16_t i = 0; i < len; i++) chk ^= payload[i];
   NRF_UART.write(HDR);
@@ -45,92 +65,147 @@ bool readFrameUSB(uint8_t& type, uint8_t* buf, uint16_t& len) {
   int c = -1;
   // 1) sync to header
   while (true) {
-    if (millis() - t0 > 1500) return false;
-    if (USB_UART.available() == 0) { delay(1); continue; }
+    if (millis() - t0 > 1500) { 
+      Serial.println("USB_UART: timeout waiting for header"); 
+      return false;
+    }
+    if (USB_UART.available() == 0) { 
+      continue; 
+    }
     c = USB_UART.read();
     if (c == HDR) break;
   }
   // 2) read type + len
-  while (USB_UART.available() < 3) { if (millis() - t0 > 1500) return false; delay(1); }
+  while (USB_UART.available() < 3) { 
+    if (millis() - t0 > 1500) { 
+      Serial.println("USB_UART: timeout waiting for type/len"); 
+      return false; 
+    } 
+  }
   type = (uint8_t)USB_UART.read();
+  if (type != TYPE_DATA) { 
+    USB_UART.println("USB_UART: unexpected type"); 
+    return false; 
+  }
   uint8_t l0 = (uint8_t)USB_UART.read();
   uint8_t l1 = (uint8_t)USB_UART.read();
   uint16_t need = (uint16_t)l0 | ((uint16_t)l1 << 8);
-
   uint16_t base = (FLOATS_PER_NOTIFICATION * sizeof(float));
-  if (!(need == base || need == (uint16_t)(base + 4))) return false;
-
+  if (!(need == base || need == (uint16_t)(base + 4))) { 
+    USB_UART.print("USB_UART: invalid length, need="); USB_UART.println(need);
+    USB_UART.print("l0="); USB_UART.print(l0); USB_UART.print(" l1="); USB_UART.println(l1);
+    return false;
+  }
   // 3) read payload
   uint16_t have = 0;
   while (have < need) {
     int n = USB_UART.readBytes(buf + have, need - have);
     if (n > 0) have += (uint16_t)n;
-    else { if (millis() - t0 > 1500) return false; delay(1); }
+    else { 
+      if (millis() - t0 > 1500) { 
+        Serial.println("USB_UART: timeout reading payload"); 
+        return false; 
+      } 
+    }
   }
-
   // 4) checksum
-  while (USB_UART.available() == 0) { if (millis() - t0 > 1500) return false; delay(1); }
+  while (USB_UART.available() == 0) { 
+    if (millis() - t0 > 1500) { 
+      Serial.println("USB_UART: timeout waiting for checksum"); 
+      return false; 
+    } 
+  }
   uint8_t chk = (uint8_t)USB_UART.read();
   uint8_t x = 0;
   for (uint16_t i = 0; i < need; i++) x ^= buf[i];
-  if (x != chk) return false;
-
+  if (x != chk) { 
+    USB_UART.print("USB_UART: checksum mismatch rx=0x"); USB_UART.print(chk, HEX);
+    USB_UART.print(" calc=0x"); USB_UART.println(x, HEX);    
+    int d = -1;
+    while ((d = USB_UART.read()) != -1) { 
+      if ((uint8_t)d == HDR) break; 
+    }
+    return false;
+  }
   len = need;
   return true;
 }
 
+static inline bool readFrameSource(uint8_t& type, uint8_t* buf, uint16_t& len) {
+#if DATA_FROM_MEMORY
+  // Synthesize a TYPE_DATA frame of exactly FLOATS_PER_NOTIFICATION floats.
+  const uint16_t need = (FLOATS_PER_NOTIFICATION * sizeof(float));
+  float* dst = reinterpret_cast<float*>(buf);
+  static size_t data_idx = 0;
+  for (size_t i = 0; i < FLOATS_PER_NOTIFICATION; ++i) {
+    dst[i] = EEG_DATA[data_idx++];
+    if (data_idx >= (size_t)EEG_DATA_LENGTH_FLOATS) data_idx = 0; // rotate
+  }
+  type = TYPE_DATA;
+  len  = need;
+  return true;
+#else
+  return readFrameUSB(type, buf, len);
+#endif
+}
+
 void setup() {
   USB_UART.begin(115200); // USB (laptop) to SpreSense
-  while (!Serial) {     // wait for USB console
-    delay(10); 
-  } 
-  NRF_UART.begin(115200);       // UART on D0/D1 to nRF
+  NRF_UART.begin(460800);
+
+#if !(IDLE_POWER_MODE == IDLE_POWER_POLLING)
+  LowPower.begin();
+  //USB_UART.println("LowPower library intialized");
+#endif
+
   randomSeed((uint32_t)micros());
+
+  g_t_filled = 0;
+
+  // initial request for samples
+  REQUEST_SAMPLES
 }
 
 void loop() {
-  static size_t sample_index = 0;
-  static size_t samples_in_batch = 0;
+#if PRINT_FORWARD_TIME
+  t_us = micros();
+#endif
   static uint8_t frame_bytes[(FLOATS_PER_NOTIFICATION * sizeof(float)) + 4];
 
   const uint16_t BYTES_PER_CHUNK = FLOATS_PER_NOTIFICATION * sizeof(float);
 
-  // NEW: read one framed block from USB and forward it
+  // read one framed block from USB and forward it
   uint8_t type;
   uint16_t len;
-  if (readFrameUSB(type, frame_bytes, len)) {
-    USB_UART.println("Ok readFrameUSB");
+  if (readFrameSource(type, frame_bytes, len)) {
     if (type == TYPE_DATA) {
       if (len == BYTES_PER_CHUNK) {
-        // no noise header → forward as-is
-        sendChunk(frame_bytes, BYTES_PER_CHUNK);
-        samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
-      } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
-        // first 4 bytes = noise_db (float32 LE)
-        float noise_db;
-        memcpy(&noise_db, frame_bytes, 4);
-        float* data = reinterpret_cast<float*>(frame_bytes + 4);
-        // 0 dB → no noise (common expectation)
-        float sigma = powf(10.0f, noise_db / 20.0f);
-        for (uint16_t i = 0; i < (BYTES_PER_CHUNK / sizeof(float)); i++) {
-          data[i] += sigma * gauss_rand();
+#if PRINT_RECEIVED_FLOATS
+        float* data = reinterpret_cast<float*>(frame_bytes);
+        USB_UART.print("RX floats: ");
+        for (size_t i = 0; i < 8 && i < FLOATS_PER_NOTIFICATION; i++) {
+          USB_UART.print(data[i], 6);
+          USB_UART.print(" ");
         }
-        sendChunk(reinterpret_cast<const uint8_t*>(data), BYTES_PER_CHUNK);
-        samples_in_batch += (FLOATS_PER_NOTIFICATION / FLOATS_PER_SAMPLE);
+        USB_UART.println();
+#endif
+        // Forward as-is
+        sendChunk(reinterpret_cast<const uint8_t*>(frame_bytes), BYTES_PER_CHUNK);
+        g_t_filled += SAMPLES_PER_NOTIFICATION;
+        if (g_t_filled >= SAMPLE_BATCH_SIZE) {
+          IDLE_WAIT_MS(4000);
+          REQUEST_SAMPLES
+          g_t_filled = 0;
+        }
+      } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
+        // Strip 4-byte noise header and forward only the floats
+        sendChunk(reinterpret_cast<const uint8_t*>(frame_bytes + 4), BYTES_PER_CHUNK);
       }
     }
   }
+#if PRINT_FORWARD_TIME
+      t_us = micros() - t_us;
+      USB_UART.print("Forwarding time (us): "); USB_UART.println(t_us);
+#endif
 
-  // Batch rollover pause behavior (unchanged)
-  if (samples_in_batch >= SAMPLE_BATCH_SIZE) {
-    samples_in_batch = 0;
-    delay(4000);
-  }
-
-  delay(notify_interval_ms);
 }
-
-// ===== Helpers to change modes from Spresense (to implement calls form laptop) =====
-void setLowPower()      { notify_interval_ms = NOTIFY_INTERVAL_LOW_POWER; sendMode(1); }
-void setNormal()        { notify_interval_ms = NOTIFY_INTERVAL_NORMAL;    sendMode(0); }
-void setPerformance()   { notify_interval_ms = NOTIFY_INTERVAL_PERFORMANCE; sendMode(2); }

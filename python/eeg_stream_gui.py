@@ -157,6 +157,7 @@ class SerialStreamer:
         self._gather_labels = []      # true labels
         self._gather_ref = []         # reference (PyTorch) predictions
         self._gather_hw = []          # hardware (Spresense) predictions
+        self.enable_checks = False    # single switch for logits/checks/model
 
     def is_running(self):
         return self.writer_thread is not None and self.writer_thread.is_alive()
@@ -205,35 +206,39 @@ class SerialStreamer:
             if idxs.size > 0:
                 start_idx = max(int(idxs[0]) - 4, 0) 
 
-        try:
-            mp = cfg.get("model_path", "models/base_pat_02.pth")
-            self._init_infer(in_channels=eeg.shape[2], model_path=mp)
-        except Exception as e:
-            self.out_queue.put(f"[WARN] Inference init failed; ref=0 will be used: {e}\n")
-            self._model = None
+        if self.enable_checks:
+            try:
+                mp = cfg.get("model_path", "models/base_pat_02.pth")
+                self._init_infer(in_channels=eeg.shape[2], model_path=mp)
+            except Exception as e:
+                self.out_queue.put(f"[WARN] Inference init failed; ref=0 will be used: {e}\n")
+                self._model = None
                 
         # Build generator (start from first label==1 if found)
         sampler = sample_stream(eeg, labels, include_label=cfg["include_label"], start_array=start_idx)
 
-        try:
-            mp = cfg.get("model_path", "models/base_pat_02.pth")
-            _preds = _infer_preds_for_eeg(eeg, model_path=mp)  # ndarray length=numArrays
-            _pred_list = _preds.tolist()
-            if start_idx:
-                _pred_list = _pred_list[start_idx:] + _pred_list[:start_idx]  # <-- align to stream start
-            self._infer_cycle = itertools.cycle(_pred_list)
-        except Exception as e:
-            self.out_queue.put(f"[WARN] Inference predictions unavailable; defaulting to 0: {e}\n")
+        if self.enable_checks:
+            try:
+                mp = cfg.get("model_path", "models/base_pat_02.pth")
+                _preds = _infer_preds_for_eeg(eeg, model_path=mp)  # ndarray length=numArrays
+                _pred_list = _preds.tolist()
+                if start_idx:
+                    _pred_list = _pred_list[start_idx:] + _pred_list[:start_idx]  # <-- align to stream start
+                self._infer_cycle = itertools.cycle(_pred_list)
+            except Exception as e:
+                self.out_queue.put(f"[WARN] Inference predictions unavailable; defaulting to 0: {e}\n")
+                self._infer_cycle = itertools.cycle([0])
+        else:
             self._infer_cycle = itertools.cycle([0])
 
         # ==== PRED-CHECK additions ====
-        if labels is not None and len(labels) > 0:
+        if labels is not None and len(labels) > 0 and self.enable_checks:
             _lst = labels.astype(int).tolist()
             if start_idx:
                 _lst = _lst[start_idx:] + _lst[:start_idx]
             self._labels_cycle = itertools.cycle(_lst)
         else:
-            self._labels_cycle = itertools.cycle([0])
+            self._labels_cycle = itertools.cycle([0]) if self.enable_checks else None
 
         self._win_labels.clear()
         self._next_window_id = 0
@@ -265,13 +270,14 @@ class SerialStreamer:
                             if self._samples_in_window >= 1024:
                                 # new window begins; record its label
                                 self._samples_in_window = 0
-                                try:
-                                    lbl = int(next(self._labels_cycle))
-                                except StopIteration:
-                                    lbl = 0
-                                self._win_labels[self._next_window_id] = lbl
-                                ds_idx = (start_idx + self._next_window_id) % eeg.shape[0]
-                                self._win_infer[self._next_window_id] = (self._infer_one_window(eeg[ds_idx, :, :]) if self._model is not None else 0)
+                                if self.enable_checks:
+                                    try:
+                                        lbl = int(next(self._labels_cycle))
+                                    except StopIteration:
+                                        lbl = 0
+                                    self._win_labels[self._next_window_id] = lbl
+                                    ds_idx = (start_idx + self._next_window_id) % eeg.shape[0]
+                                    self._win_infer[self._next_window_id] = (self._infer_one_window(eeg[ds_idx, :, :]) if self._model is not None else 0)
                                 self._next_window_id += 1
                         c = crc8(buf)
                         off = 4
@@ -335,6 +341,8 @@ class SerialStreamer:
                             if line.startswith("PRED,"):
                                 parts = line.strip().split(",")
                                 if len(parts) >= 3:
+                                    if not self.enable_checks:
+                                        continue
                                     try:
                                         win = int(parts[1]); pred = int(parts[2])
 
@@ -373,7 +381,7 @@ class SerialStreamer:
                                         handled = True
                                     except ValueError:
                                         pass
-                                time.sleep(1)
+                                time.sleep(self.cfg.get("write_timeout", 0))  # give device time to prep next REQ
 
                         
                         if not handled:
@@ -529,12 +537,13 @@ class App(tk.Tk):
         self.port_var = tk.StringVar()
         self.baud_var = tk.IntVar(value=1152000)
         self.file_var = tk.StringVar(value="data/data.bin")
-        self.chunk_var = tk.IntVar(value=16)
-        self.delay_var = tk.DoubleVar(value=300.0)
-        self.write_timeout_var = tk.DoubleVar(value=2.0)
+        self.chunk_var = tk.IntVar(value=2)
+        self.delay_var = tk.DoubleVar(value=2)
+        self.write_timeout_var = tk.DoubleVar(value=0)
         self.xonxoff_var = tk.BooleanVar(value=False)
         self.rtscts_var = tk.BooleanVar(value=False)
         self.include_label_var = tk.BooleanVar(value=False)
+        self.enable_checks_var = tk.BooleanVar(value=False)
         self.noise_db_var = tk.DoubleVar(value=0.0)
 
         # Port row
@@ -567,6 +576,7 @@ class App(tk.Tk):
         ttk.Checkbutton(flags, text="XON/XOFF", variable=self.xonxoff_var).pack(side=tk.LEFT, padx=6)
         ttk.Checkbutton(flags, text="RTS/CTS", variable=self.rtscts_var).pack(side=tk.LEFT, padx=6)
         ttk.Checkbutton(flags, text="Include label", variable=self.include_label_var).pack(side=tk.LEFT, padx=6)
+        ttk.Checkbutton(flags, text="Enable logits/checks", variable=self.enable_checks_var).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(flags, text="Noise dB").pack(side=tk.LEFT, padx=(12,2))
         ttk.Entry(flags, textvariable=self.noise_db_var, width=10).pack(side=tk.LEFT, padx=(0,6))
@@ -641,6 +651,7 @@ class App(tk.Tk):
             "xonxoff": bool(self.xonxoff_var.get()),
             "rtscts": bool(self.rtscts_var.get()),
             "include_label": bool(self.include_label_var.get()),
+            "enable_checks": bool(self.enable_checks_var.get()),
             "noise_db": float(self.noise_db_var.get()),
         }
         if not cfg["port"]:
