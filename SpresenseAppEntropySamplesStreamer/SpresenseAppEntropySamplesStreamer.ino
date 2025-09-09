@@ -52,7 +52,7 @@ static bool g_requested = false;
 #if PRINT_TIMINGS
 static uint32_t t_us      = 0; 
 #endif
-#if DATA_FROM_MEMORY
+#if DATA_FROM_MEMORY || !SEND_ENTROPY
 static bool sent_window = false;
 #endif
 
@@ -72,7 +72,7 @@ static bool sent_window = false;
 #define ENTROPY_THRESHOLD_BITS 0.0001f
 
 #define SEND_ENTROPY 0 // set to zero to send at sepcific intervals regardless of entropy
-#define SEND_WINDOW_RATE 10 // send one window every N windows (if SEND_ENTROPY=0)
+#define SEND_WINDOW_RATE 1 // send one window every N windows (if SEND_ENTROPY=0)
 
 // UART framing (must match nRF side)
 static const uint8_t HDR = 0xAA;

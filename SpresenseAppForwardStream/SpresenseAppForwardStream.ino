@@ -44,6 +44,12 @@ static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrap
   delay(ms);
 #endif
 }
+// Timing constants
+#define WINDOW_TOTAL_TIME_MS 4000
+#define READ_AND_SEND_MS 1653
+#define TOTAL_TIME (WINDOW_TOTAL_TIME_MS - READ_AND_SEND_MS)
+#define SLEEP_TIME ((TOTAL_TIME / 1000) * 1000)
+#define POLL_TIME  (TOTAL_TIME % 1000)
 
 #define REQUEST_SAMPLES USB_UART.println("REQ 1024");
 
@@ -167,9 +173,6 @@ void setup() {
 }
 
 void loop() {
-#if PRINT_FORWARD_TIME
-  t_us = micros();
-#endif
   static uint8_t frame_bytes[(FLOATS_PER_NOTIFICATION * sizeof(float)) + 4];
 
   const uint16_t BYTES_PER_CHUNK = FLOATS_PER_NOTIFICATION * sizeof(float);
@@ -193,9 +196,15 @@ void loop() {
         sendChunk(reinterpret_cast<const uint8_t*>(frame_bytes), BYTES_PER_CHUNK);
         g_t_filled += SAMPLES_PER_NOTIFICATION;
         if (g_t_filled >= SAMPLE_BATCH_SIZE) {
-          IDLE_WAIT_MS(4000);
           REQUEST_SAMPLES
           g_t_filled = 0;
+#if PRINT_FORWARD_TIME
+          t_us = micros() - t_us;
+          USB_UART.print("Forwarding time (us): "); USB_UART.println(t_us);
+          t_us = micros();
+#endif
+        delay(POLL_TIME);
+        IDLE_WAIT_MS(SLEEP_TIME);
         }
       } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
         // Strip 4-byte noise header and forward only the floats
@@ -203,9 +212,5 @@ void loop() {
       }
     }
   }
-#if PRINT_FORWARD_TIME
-      t_us = micros() - t_us;
-      USB_UART.print("Forwarding time (us): "); USB_UART.println(t_us);
-#endif
 
 }

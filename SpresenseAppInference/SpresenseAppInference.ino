@@ -28,7 +28,7 @@
 #define IDLE_POWER_SLEEP       1
 #define IDLE_POWER_COLD_SLEEP  2 // this re-calls setup()
 #define IDLE_POWER_DEEP_SLEEP  3 // this re-calls setup()
-#define IDLE_POWER_MODE    IDLE_POWER_COLD_SLEEP
+#define IDLE_POWER_MODE    IDLE_POWER_SLEEP
 
 static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrapper
 #if (IDLE_POWER_MODE == IDLE_POWER_POLLING)
@@ -43,6 +43,13 @@ static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrap
   delay(ms);
 #endif
 }
+
+// Timing constants
+#define WINDOW_TOTAL_TIME_MS 4000
+#define INFERENCE_AND_SEND_MS 988
+#define TOTAL_TIME (WINDOW_TOTAL_TIME_MS - INFERENCE_AND_SEND_MS)
+#define SLEEP_TIME ((TOTAL_TIME / 1000) * 1000)
+#define POLL_TIME  (TOTAL_TIME % 1000)
 
 // Tensor arena 
 #define ARENA_KB 176
@@ -304,10 +311,6 @@ void setup() {
 
 void loop() {
 
-#if PRINT_INFERENCE_TIME
-  t_us = micros();
-#endif
-
   if (g_t_filled == 0 && !g_requested) {
     g_requested = true;
 #if !DATA_FROM_MEMORY
@@ -451,6 +454,12 @@ void loop() {
     samples_in_batch = 0;
     g_window_id++;
     g_requested = true;
+#if PRINT_INFERENCE_TIME
+      t_us = micros() - t_us;
+      USB_UART.print("Inference time (us): "); USB_UART.println(t_us);
+      t_us = micros();
+#endif
+
 #if !DATA_FROM_MEMORY
     REQUEST_SAMPLES
 #endif
@@ -460,12 +469,7 @@ void loop() {
   if (samples_in_batch >= SAMPLE_BATCH_SIZE) {
     samples_in_batch = 0;
   }
-
-#if PRINT_INFERENCE_TIME
-      t_us = micros() - t_us;
-      USB_UART.print("Inference time (us): "); USB_UART.println(t_us);
-#endif
-
-  IDLE_WAIT_MS(4000);
+  delay(POLL_TIME);
+  IDLE_WAIT_MS(SLEEP_TIME);
 
 }
