@@ -4,6 +4,9 @@
 extern "C" {
   #include "ble_gatt.h"
 }
+extern "C" {
+  #include "nrf_sdm.h"   // for sd_app_evt_wait()
+}
 
 #define BLE_IDLE 0
 
@@ -80,6 +83,11 @@ void scheduleNext();
 void sendOneNotificationFromUART();
 void flushUartInput();
 static bool append_chunk_to_batch(const uint8_t* src144);
+
+static inline void low_power_wait() {
+  // Sleep until any IRQ (UART RX, timer, BLE event, etc.)
+  (void) sd_app_evt_wait();
+}
 
 void startAdv() {
   Bluefruit.Advertising.stop();
@@ -166,9 +174,6 @@ void connect_callback(uint16_t conn_handle)
 
   flushUartInput();
 
-  // request connection interval of 7.5 ms
-  //conn->requestConnectionParameter(6); // in unit of 1.25
-
 }
 
 void loop() {
@@ -177,7 +182,14 @@ void loop() {
     delay(50); // TODO instead of this polling use the wait for event functions
     return; 
   }
+  // If we're not actively flushing a batch and UART has nothing, sleep.
+  if (!g_forward_active && SP_UART.available() == 0) {
+    low_power_wait();
+    return;
+  }
   sendOneNotificationFromUART();
+#else
+  low_power_wait();
 #endif
 }
 
