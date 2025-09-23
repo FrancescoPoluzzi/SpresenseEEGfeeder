@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include "data.h"
 #include <LowPower.h>
+#include <RTC.h>
 
 #define PRINT_FORWARD_TIME 0
 #if PRINT_FORWARD_TIME
@@ -156,8 +157,11 @@ static inline bool readFrameSource(uint8_t& type, uint8_t* buf, uint16_t& len) {
 }
 
 void setup() {
-  USB_UART.begin(115200); // USB (laptop) to SpreSense
+  USB_UART.begin(921600); // USB (laptop) to SpreSense
   NRF_UART.begin(460800);
+#if ( IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP ) | ( IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP )
+  RTC.begin();
+#endif
 
 #if !(IDLE_POWER_MODE == IDLE_POWER_POLLING)
   LowPower.begin();
@@ -196,15 +200,17 @@ void loop() {
         sendChunk(reinterpret_cast<const uint8_t*>(frame_bytes), BYTES_PER_CHUNK);
         g_t_filled += SAMPLES_PER_NOTIFICATION;
         if (g_t_filled >= SAMPLE_BATCH_SIZE) {
-          REQUEST_SAMPLES
           g_t_filled = 0;
 #if PRINT_FORWARD_TIME
           t_us = micros() - t_us;
           USB_UART.print("Forwarding time (us): "); USB_UART.println(t_us);
           t_us = micros();
 #endif
+#if DATA_FROM_MEMORY
         delay(POLL_TIME);
         IDLE_WAIT_MS(SLEEP_TIME);
+#endif
+        REQUEST_SAMPLES
         }
       } else if (len == (uint16_t)(BYTES_PER_CHUNK + 4)) {
         // Strip 4-byte noise header and forward only the floats

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "signal_proc.h"
+#include <RTC.h>
 
 //#define TF_LITE_STRIP_ERROR_STRINGS
 
@@ -88,6 +89,7 @@ static const uint8_t HDR = 0xAA;
 static const uint8_t TYPE_DATA = 0xD1;
 
 #define USB_UART Serial
+#define NRF_UART Serial2
 
 // Request to host
 #define REQUEST_SAMPLES USB_UART.println("REQ 1024");
@@ -223,9 +225,13 @@ static inline bool readFrameSource(uint8_t& type, uint8_t* buf, uint16_t& len) {
 void setup() {
 
   USB_UART.begin(921600); // USB (laptop) to SpreSense
+ // NRF_UART.begin(460800);
 #if !(IDLE_POWER_MODE == IDLE_POWER_POLLING)
   LowPower.begin();
   //USB_UART.println("LowPower library intialized");
+#endif
+#if ( IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP ) | ( IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP )
+  RTC.begin();
 #endif
 
   randomSeed((uint32_t)micros());
@@ -245,7 +251,7 @@ void setup() {
   g_resolver.AddDequantize();
   //USB_UART.println("setup: ops registered");
 
-  // TFLM init (ADDED)
+  // TFLM init
   static tflite::MicroErrorReporter micro_error_reporter;
   g_error_reporter = &micro_error_reporter;
   //USB_UART.println("setup: target+reporter initialized");
@@ -460,6 +466,9 @@ void loop() {
       t_us = micros();
 #endif
 
+    delay(POLL_TIME);
+    IDLE_WAIT_MS(SLEEP_TIME);
+
 #if !DATA_FROM_MEMORY
     REQUEST_SAMPLES
 #endif
@@ -469,7 +478,6 @@ void loop() {
   if (samples_in_batch >= SAMPLE_BATCH_SIZE) {
     samples_in_batch = 0;
   }
-  delay(POLL_TIME);
-  IDLE_WAIT_MS(SLEEP_TIME);
+
 
 }

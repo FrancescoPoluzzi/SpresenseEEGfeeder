@@ -4,6 +4,8 @@
 #include "signal_proc.h"
 #include "data.h"
 #include <LowPower.h>
+#include <RTC.h>
+#include <EEPROM.h>
 
 //#define TF_LITE_STRIP_ERROR_STRINGS
 
@@ -96,6 +98,9 @@ static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrap
 #elif (IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP)
   LowPower.coldSleep( ms/1000 );
 #elif (IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP)
+  save_state();
+  USB_UART.end(); // USB (laptop) to SpreSense
+  NRF_UART.end();
   (void)ms; LowPower.deepSleep( ms/1000 );            // note: may not return
 #else
   delay(ms);
@@ -103,6 +108,14 @@ static inline void IDLE_WAIT_MS(uint32_t ms) {  // ADDED: central idle wait wrap
 }
 
 #define REQUEST_SAMPLES USB_UART.println("REQ 1024");
+
+void save_state() {
+  EEPROM.update(0, (uint8_t)(g_window_id & 0xFF));
+  EEPROM.update(1, (uint8_t)((g_window_id >> 8) & 0xFF));
+  EEPROM.update(2, (uint8_t)((g_window_id >> 16) & 0xFF));
+  EEPROM.update(3, (uint8_t)((g_window_id >> 24) & 0xFF));
+}
+
 
 // BLE/nRF chunk sender (same framing as ForwardStream)
 static void sendChunk(const uint8_t* payload, uint16_t len) {
@@ -248,6 +261,10 @@ void setup() {
   USB_UART.begin(921600); // USB (laptop) to SpreSense
   NRF_UART.begin(460800);
 
+#if ( IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP ) | ( IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP )
+  RTC.begin();
+#endif
+
   randomSeed((uint32_t)micros());
 
   tflite::InitializeTarget();
@@ -263,18 +280,13 @@ void setup() {
   g_resolver.AddRelu(); 
   g_resolver.AddQuantize();
   g_resolver.AddDequantize();
-  USB_UART.println("setup: ops registered");
 
   // TFLM init (ADDED)
   static tflite::MicroErrorReporter micro_error_reporter;
   g_error_reporter = &micro_error_reporter;
-  USB_UART.println("setup: target+reporter initialized");
   g_model = tflite::GetModel(base_pat_02_int8);
   if (g_model->version() != TFLITE_SCHEMA_VERSION) {
-    USB_UART.println("Model schema mismatch");
     while (1) { delay(1000); }
-  } else {
-    Serial.println("Model version: " + String(g_model->version()));
   }
 #if DEBUG_ALLOCATE_TENSORS
   PrintOps(g_model);
@@ -284,44 +296,24 @@ void setup() {
   static tflite::MicroInterpreter s_interpreter(
       g_model, g_resolver, g_tensor_arena, kArenaSize, g_error_reporter);
   g_interpreter = &s_interpreter;
-  USB_UART.println("setup: interpreter constructed");
 
   TfLiteStatus alloc_status = g_interpreter->AllocateTensors();
-  if (alloc_status != kTfLiteOk) {
-    USB_UART.println("AllocateTensors failed: check ops vs. arena size");
-    size_t used = g_interpreter->arena_used_bytes();
-    USB_UART.print("Bytes actually used = ");
-    USB_UART.println(used);
-    return;
-  } else {
-    Serial.println("AllocateTensor() Success");
-  }
 
   g_input  = g_interpreter->input(0);
   g_output = g_interpreter->output(0);
   if (g_input->type == kTfLiteInt8) {
     g_in_scale = g_input->params.scale;
     g_in_zp    = g_input->params.zero_point;
-    USB_UART.print("in.scale = "); USB_UART.println(g_in_scale, 7);
-    USB_UART.print("in.zp    = "); USB_UART.println(g_in_zp);
   }
   g_t_filled = 0;
-  USB_UART.println("setup: tensors cached; entering loop");
 
-  // input size and type check
-  USB_UART.print("input dims (size="); USB_UART.print(g_input->dims->size); USB_UART.println(")");
-  for (int i = 0; i < g_input->dims->size; ++i) {
-    USB_UART.print("  dim["); USB_UART.print(i); USB_UART.print("] = ");
-    USB_UART.println(g_input->dims->data[i]);
-    delay(200);
-  }
-  USB_UART.print("input type = ");
-  USB_UART.println(g_input->type == kTfLiteInt8 ? "int8" :
-                  "not supported!");
-  USB_UART.print("output type = ");
-  USB_UART.println(g_output->type == kTfLiteInt8 ? "int8" :
-                  "not supported!");
-
+  // restore state if in deep sleep mode
+#if ( IDLE_POWER_MODE == IDLE_POWER_COLD_SLEEP ) | ( IDLE_POWER_MODE == IDLE_POWER_DEEP_SLEEP ) & DATA_FROM_MEMORY
+  g_window_id = ((uint32_t)EEPROM.read(0))
+                | ((uint32_t)EEPROM.read(1) << 8)
+                | ((uint32_t)EEPROM.read(2) << 16)
+                | ((uint32_t)EEPROM.read(3) << 24);
+#endif
   g_requested = true;
   REQUEST_SAMPLES
 
@@ -532,6 +524,7 @@ void loop() {
     t_us = micros() - t_us;
     USB_UART.print("Send data time (us): "); USB_UART.println(t_us);
 #endif
+    g_window_id++;
     #if !DATA_FROM_MEMORY
         delay(NOTIFY_INTERVAL);
     #else
@@ -548,7 +541,6 @@ void loop() {
     // reset buffer for next window
     g_t_filled = 0;
     samples_in_batch = 0;
-    g_window_id++;
     g_requested = true;
     REQUEST_SAMPLES
   }
