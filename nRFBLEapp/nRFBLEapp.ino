@@ -19,6 +19,14 @@ extern "C" {
 #define BATCH_FLOATS                 (SAMPLE_BATCH_SIZE*FLOATS_PER_SAMPLE)   // 1024*18 = 18432
 #define BATCH_BYTES                  (BATCH_FLOATS*sizeof(float))  
 
+#define REQUEST_CONNECTION_PARAMS 1
+#define CONN_INTERVAL_SLOW   1000  // 6250 = 4s, 500 = 0.4s
+#define CONN_LATENCY_SLOW    50   // 0 = no latency
+#define CONN_TIMEOUT_SLOW    10000
+#define CONN_INTERVAL_FAST   39    // 7.5ms
+#define CONN_LATENCY_FAST    0    // 0 = no latency
+#define CONN_TIMEOUT_FAST    500   
+
 static const uint32_t SAMPLE_INTERVAL_MS = 4000;
 static uint8_t chan_idx = 0;
 static uint32_t next_due = 0;
@@ -168,9 +176,15 @@ void connect_callback(uint16_t conn_handle)
 
   mtu = conn->getMtu();
 
-  delay(1000);
-
   PRINT_UART.printf("ATT_MTU (on connect) = %u\r\n", mtu);
+
+#if REQUEST_CONNECTION_PARAMS
+  PRINT_UART.printf("Conn params: interval=%u (x1.25ms), latency=%u, timeout=%u (x10ms)\r\n",
+                        conn->getConnectionInterval(), conn->getSlaveLatency(), conn->getSupervisionTimeout());
+
+  PRINT_UART.println("Request to change Connection Parameters (slow)");
+  conn->requestConnectionParameter(CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
+#endif
 
   flushUartInput();
 
@@ -288,6 +302,7 @@ void sendOneNotificationFromUART() {
   uint16_t base = (cur_mtu > 3) ? (uint16_t)(cur_mtu - 3) : 20;
   uint16_t chunk = (uint16_t)((base / 4) * 4);
   if (chunk == 0) chunk = 20;
+  BLEConnection* conn = Bluefruit.Connection(g_conn);
 
   // 0) If there is a pending tail from last time, try to flush it first.
   if (pending_len) {
@@ -325,7 +340,9 @@ void sendOneNotificationFromUART() {
     g_forward_off = 0;
     g_forward_end = 0;
     g_batch_filled = 0;
-
+#if REQUEST_CONNECTION_PARAMS
+    conn->requestConnectionParameter(CONN_INTERVAL_FAST, CONN_LATENCY_FAST, CONN_TIMEOUT_FAST);
+#endif
   #ifdef PROFILE_TIMING
     t_ble_end_us = micros();
     uint32_t uart_read_us = t_uart_end_us - t_uart_begin_us;
@@ -384,6 +401,9 @@ void sendOneNotificationFromUART() {
         g_forward_active = true;
         g_forward_off = 0;
         g_forward_end = BATCH_BYTES;
+#if REQUEST_CONNECTION_PARAMS
+        conn->requestConnectionParameter(CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
+#endif
 #ifdef PROFILE_TIMING
         t_uart_end_us = micros();
         timing_batch_active = false;
@@ -399,6 +419,9 @@ void sendOneNotificationFromUART() {
         g_forward_active = true;
         g_forward_off = 0;
         g_forward_end = BATCH_BYTES;
+#if REQUEST_CONNECTION_PARAMS
+        conn->requestConnectionParameter(CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
+#endif        
         return;
       }
       // else: continue attempting to read more frames this tick (aggressively drain UART)
