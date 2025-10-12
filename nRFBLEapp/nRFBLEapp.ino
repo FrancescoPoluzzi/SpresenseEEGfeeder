@@ -20,16 +20,18 @@ extern "C" {
 #define BATCH_BYTES                  (BATCH_FLOATS*sizeof(float))  
 
 #define REQUEST_CONNECTION_PARAMS 1
-#define CONN_INTERVAL_SLOW   1000  // 6250 = 4s, 500 = 0.4s
-#define CONN_LATENCY_SLOW    50   // 0 = no latency
-#define CONN_TIMEOUT_SLOW    10000
-#define CONN_INTERVAL_FAST   39    // 7.5ms
+#define CONN_INTERVAL_SLOW   200 
+#define CONN_LATENCY_SLOW    0   // 0 = no latency
+#define CONN_TIMEOUT_SLOW    2000
+#define CONN_INTERVAL_FAST   10    // 7.5ms
 #define CONN_LATENCY_FAST    0    // 0 = no latency
 #define CONN_TIMEOUT_FAST    500   
 
 static const uint32_t SAMPLE_INTERVAL_MS = 4000;
 static uint8_t chan_idx = 0;
 static uint32_t next_due = 0;
+static uint32_t last_uart_activity_ms = 0;
+static bool slow_params_active = false;
 
 // ====== UUIDs ======
 #define EEG_SVC_UUID   "0000745d-0000-1100-8800-00605f9c34ca"
@@ -179,11 +181,11 @@ void connect_callback(uint16_t conn_handle)
   PRINT_UART.printf("ATT_MTU (on connect) = %u\r\n", mtu);
 
 #if REQUEST_CONNECTION_PARAMS
+  conn->requestConnectionParameter(CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
   PRINT_UART.printf("Conn params: interval=%u (x1.25ms), latency=%u, timeout=%u (x10ms)\r\n",
                         conn->getConnectionInterval(), conn->getSlaveLatency(), conn->getSupervisionTimeout());
 
   PRINT_UART.println("Request to change Connection Parameters (slow)");
-  conn->requestConnectionParameter(CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
 #endif
 
   flushUartInput();
@@ -193,10 +195,30 @@ void connect_callback(uint16_t conn_handle)
 void loop() {
 #if !BLE_IDLE
   if (!device_connected || !notifications_enabled) {
-    delay(50); // TODO instead of this polling use the wait for event functions
+    low_power_wait();
     return; 
   }
-  // If we're not actively flushing a batch and UART has nothing, sleep.
+
+  uint32_t now = millis();
+
+  // if UART has data, mark activity
+  if (SP_UART.available() > 0) {
+    last_uart_activity_ms = now;
+
+    if (slow_params_active) {
+      Bluefruit.Connection(g_conn)->requestConnectionParameter(
+          CONN_INTERVAL_FAST, CONN_LATENCY_FAST, CONN_TIMEOUT_FAST);
+      slow_params_active = false;
+    }
+  }
+
+  // if no data for >500 ms, go slow
+  if ((now - last_uart_activity_ms > 500) && !slow_params_active && device_connected) {
+    Bluefruit.Connection(g_conn)->requestConnectionParameter(
+        CONN_INTERVAL_SLOW, CONN_LATENCY_SLOW, CONN_TIMEOUT_SLOW);
+    slow_params_active = true;
+  }
+
   if (!g_forward_active && SP_UART.available() == 0) {
     low_power_wait();
     return;
