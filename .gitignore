@@ -1,9 +1,8 @@
-TODOs.txt
 python/.venv/
-python/eeg_gui_validation_script.py
-python/results_batch.txt
 *.pyc
 *.vscode
 python/models/base_pat_02_tf_savedmodel
 .DS_Store
-
+*.txt
+*.xlsx
+*.pdf
