@@ -98,11 +98,6 @@ def generate_data_header(bin_path="data/data.bin",
     """
     Create an Arduino header with input data in the exact order used by the serial streamer:
     sample-major order, 18 floats per sample (channels 0..17), time increasing within each window.
-    The header is wrapped in a compile-time switch:
-        #define DATA_FROM_MEMORY 0
-        #if DATA_FROM_MEMORY
-            static const float EEG_DATA[] = { ... };
-        #endif
     """
     try:
         import numpy as np
@@ -144,8 +139,6 @@ def generate_data_header(bin_path="data/data.bin",
         with open(header_path, "w") as h:
             h.write("// Auto-generated with the script python/inference.py\n")
             h.write("#pragma once\n")
-            h.write("#define DATA_FROM_MEMORY 0\n\n")
-            h.write("#if DATA_FROM_MEMORY\n")
             h.write(f"static const unsigned int EEG_DATA_LENGTH_FLOATS = {needed}u;\n")
             h.write(f"static const unsigned int EEG_DATA_LENGTH_BYTES  = {needed}u * sizeof(float);\n")
             h.write("static const float EEG_DATA[] = {")
@@ -155,7 +148,6 @@ def generate_data_header(bin_path="data/data.bin",
                 # Use float literals; 8 sig figs keeps file size reasonable while preserving fp32 intent.
                 h.write(f"{float(np.float32(v)):.8g}f, ")
             h.write("\n};\n")
-            h.write("#endif // DATA_FROM_MEMORY\n")
         print(f"Data header exported to {header_path} with {needed} floats.")
     except Exception as e:
         print(f"Header generation failed: {e}")

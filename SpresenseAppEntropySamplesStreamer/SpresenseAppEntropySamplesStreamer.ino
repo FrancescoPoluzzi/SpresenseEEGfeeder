@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include "signal_proc.h"
-#include "data.h"
 #include <LowPower.h>
 #include <RTC.h>
 #include <EEPROM.h>
@@ -23,6 +22,11 @@
 #define PRINT_ENTROPY 0
 #define PRINT_PREDICTION 0 
 #define PRINT_TIMINGS 0
+
+#define DATA_FROM_MEMORY 0
+#if DATA_FROM_MEMORY
+#include "data.h"
+#endif
 
 // Timing constants
 #define WINDOW_TOTAL_TIME_MS 4000

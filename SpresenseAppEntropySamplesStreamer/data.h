@@ -1,8 +1,5 @@
 // Auto-generated with the script python/inference.py
 #pragma once
-#define DATA_FROM_MEMORY 0
-
-#if DATA_FROM_MEMORY
 static const unsigned int EEG_DATA_LENGTH_FLOATS = 180u;
 static const unsigned int EEG_DATA_LENGTH_BYTES  = 180u * sizeof(float);
 static const float EEG_DATA[] = {
@@ -22,4 +19,3 @@ static const float EEG_DATA[] = {
  -0.00045270508f, 0.00041566079f, -0.00023169573f, 0.00060248538f, 0.00037585021f, -0.00054990978f, 0.00075303705f, -0.00047493883f, 0.00029608552f, 2.6080521e-05f, 0.00025299945f, -0.00018412917f, 
  0.00027567268f, 0.00025420665f, 8.820041e-05f, 0.00013593578f, 5.6372603e-05f, 0.00017061614f, -0.00027349099f, 0.00057133933f, -2.7136846e-05f, 0.00040500358f, 0.00043035098f, -0.00028405708f, 
 };
-#endif // DATA_FROM_MEMORY

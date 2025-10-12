@@ -14,7 +14,11 @@
 #include "tensorflow/lite/micro/micro_error_reporter.h"
 #include "tensorflow/lite/micro/system_setup.h"
 
+#define DATA_FROM_MEMORY 0
+#if DATA_FROM_MEMORY
 #include "data.h"
+#endif
+
 #include <LowPower.h>
 
 #define DEBUG_ALLOCATE_TENSORS 0

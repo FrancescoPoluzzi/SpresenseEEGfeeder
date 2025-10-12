@@ -1,9 +1,13 @@
 // SpresenseAppForwardStream.ino
 
 #include <Arduino.h>
-#include "data.h"
 #include <LowPower.h>
 #include <RTC.h>
+
+#define DATA_FROM_MEMORY 0
+#if DATA_FROM_MEMORY
+#include "data.h"
+#endif
 
 #define PRINT_FORWARD_TIME 0
 #if PRINT_FORWARD_TIME
