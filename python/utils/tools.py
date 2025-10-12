@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+import torch.nn.functional as F
 from sklearn.metrics import (
     precision_score,
     recall_score,
@@ -237,3 +238,24 @@ def load_arrays_and_labels_from_bin(filename):
             labels = None  # Or set default labels if necessary
 
     return data, labels
+
+def filter_by_entropy_or_positive(model, loader, device, threshold):
+    """
+    Return indices of samples whose predicted entropy > threshold
+    OR predicted class == 1.
+    """
+    model.eval()
+    keep_idx = []
+
+    with torch.no_grad():
+        for i, (x, y) in enumerate(loader):
+            x = x.to(device)
+            logits = model(x)
+            probs = F.softmax(logits, dim=1)
+            entropy = -(probs * probs.log()).sum(dim=1)   # shape: [batch]
+            pred = probs.argmax(dim=1)
+            mask = (entropy > threshold) | (pred == 1)
+            base = i * loader.batch_size
+            keep_idx.extend((base + torch.nonzero(mask, as_tuple=True)[0]).tolist())
+
+    return keep_idx
